@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::pmm;
 use crate::process::{Process, ProcessState};
+use crate::vmm;
 
 #[repr(C)]
 pub struct Context {
@@ -41,9 +42,7 @@ pub static mut SCHEDULER: Scheduler = Scheduler {
 };
 
 // Монотонный счётчик pid. Стартовые процессы заняли 1 и 2, поэтому начинаем с 3.
-// Только растёт и не переиспользует значения: виртуальные адреса user-стека и
-// кода в Process::new зависят от pid (стек + pid*4K, код + pid*CODE_PAGES*4K), reap не размаппивает их —
-// повторный pid мог бы наложиться на ещё живущий маппинг.
+// Значения не переиспользуются, чтобы pid в `ps` однозначно указывал на процесс.
 static mut NEXT_PID: u64 = 3;
 
 /// Выдать следующий свободный pid.
@@ -93,8 +92,10 @@ impl Scheduler {
                 if p.state == ProcessState::Dead {
                     // Возвращаем ФИЗИЧЕСКИЕ страницы стеков (базовые адреса от alloc,
                     // НЕ вершины). Кодовую страницу (fn_phys) не трогаем — это код ядра.
+                    // PML4 и таблицы user-маппингов у процесса свои — освобождаем их.
                     pmm::free(p.kernel_stack_phys);
                     pmm::free(p.user_stack_phys);
+                    vmm::free_address_space(p.pml4_phys);
                     // Освобождаем слот в самом планировщике
                     self.processes[i] = None;
                     self.count -= 1;

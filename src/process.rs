@@ -46,6 +46,7 @@ pub struct Process {
     // по ней нельзя.
     pub kernel_stack_phys: u64,
     pub user_stack_phys: u64,
+    pub pml4_phys: u64,
     pub context: Context,
     pub fds: Vec<Option<OpenFile>>,
     pub grants: Vec<Grant>,
@@ -77,53 +78,51 @@ impl Process {
         // (TSS-стек в main.rs тоже физический — здесь приводим к тому же инварианту.)
         let stack_top = (stack + 4096) & !0xF;
 
-        // user stack маппим с флагом USER
-        // user stack — за пределами identity-map (0-1TB покрыта large pages)
-        // pml4[2] пустой → vmm::map создаст нормальные 4KB таблицы
-        //
-        // Адрес обязан зависеть от pid: все процессы делят один pml4/CR3, и
-        // map() второго процесса иначе перетрёт маппинг первого (один и тот же
-        // virt → разные phys, «последний выигрывает») → процессы начинают
-        // делить физическую страницу стека. Смещение pid*4KB остаётся внутри
-        // pml4[2], не задевая соседние записи.
-        let user_stack_virt: u64 = 0x0000_0100_0000_0000 + pid * 0x1000;
+        // user stack маппим с флагом USER.
+        // Адрес за пределами identity-map (0-1TB покрыта large pages):
+        // pml4[2] пустой → vmm::map создаст нормальные 4KB таблицы.
+        // У процесса свой PML4, поэтому адрес одинаков у всех процессов.
+        let user_stack_virt: u64 = 0x0000_0100_0000_0000;
 
         let fn_phys = (entry - KERNEL_VIRT) & !0xFFF;
         let fn_offset = entry & 0xFFF;
         // 0x400000 попадает в 1GB large page boot-таблицы (pml4[0]),
         // vmm не может создать 4KB внутри неё — берём pml4[4] (свободен).
-        // pid-смещение — по той же причине, что и для user_stack_virt: иначе
-        // второй процесс перетрёт кодовую страницу первого. Шаг = CODE_PAGES
-        // страниц, чтобы вторая страница кода pid N не совпала с первой pid N+1.
-        let user_code_virt: u64 = 0x0000_0200_0000_0000 + pid * CODE_PAGES * PAGE_SIZE;
+        let user_code_virt: u64 = 0x0000_0200_0000_0000;
+
+        // user_stack_top теперь указывает на верхушку этой страницы
+        let user_stack_top = user_stack_virt + 4096;
+
+        // Своё адресное пространство: отдельный PML4 на процесс.
+        let proc_pml4_phys = unsafe { pmm::alloc() };
+        if proc_pml4_phys == 0 {
+            panic!("Process: out of memory for PML4");
+        }
 
         unsafe {
-            let pml4_ptr = &pml4 as *const _ as *mut crate::vmm::PageTable;
-            (*pml4_ptr).map(
-                user_stack_virt,
-                user_stack_phys,
-                crate::vmm::PAGE_WRITABLE | crate::vmm::PAGE_USER,
-            );
+            let proc_pml4 = proc_pml4_phys as *mut crate::vmm::PageTable;
+            core::ptr::write_bytes(proc_pml4 as *mut u8, 0, 4096);
+
+            // Ядерные записи должны пережить смену CR3: identity map
+            // (0-1TB) нужен PMM/стекам/heap, higher-half — коду и данным
+            // ядра. PML4[256] — это 0xFFFF_8000_0000_0000, а не 511.
+            let kernel_pml4 = &pml4 as *const _ as *const crate::vmm::PageTable;
+            for idx in [0usize, 1, 256] {
+                (*proc_pml4).entries[idx] = (*kernel_pml4).entries[idx];
+            }
+
+            (*proc_pml4).map(user_stack_virt, user_stack_phys, PAGE_WRITABLE | PAGE_USER);
 
             // Функция может начинаться у конца страницы и продолжаться на
             // следующей — мапим CODE_PAGES подряд. Ядро лежит в физической
             // памяти сплошным куском, поэтому следующая страница — fn_phys + 4K.
             for i in 0..CODE_PAGES {
-                (*pml4_ptr).map(
+                (*proc_pml4).map(
                     user_code_virt + i * PAGE_SIZE,
                     fn_phys + i * PAGE_SIZE,
                     PAGE_WRITABLE | PAGE_USER,
                 );
             }
-        }
-
-        // user_stack_top теперь указывает на верхушку этой страницы
-        let user_stack_top = user_stack_virt + 4096;
-
-        // читаем текущий CR3
-        let cr3: u64;
-        unsafe {
-            core::arch::asm!("mov {}, cr3", out(reg) cr3);
         }
 
         Process {
@@ -141,6 +140,7 @@ impl Process {
                 (user_stack_virt, user_stack_virt + PAGE_SIZE),
             ],
             user_stack_phys,
+            pml4_phys: proc_pml4_phys,
             context: Context {
                 rax: 0,
                 rbx: 0,
@@ -162,7 +162,7 @@ impl Process {
                 cs: 0x23, // user code  (DPL=3)
                 ss: 0x1B, // user data  (DPL=3)
                 rsp: user_stack_top,
-                cr3,
+                cr3: proc_pml4_phys,
                 kernel_stack: stack_top,
             },
             fds: Vec::from([None, None, None]),

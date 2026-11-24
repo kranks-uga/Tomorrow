@@ -91,3 +91,64 @@ pub unsafe fn load(pml4: *mut PageTable) {
     // pml4 — это статик из boot.s, его адрес == физический (identity map).
     core::arch::asm!("mov cr3, {}", in(reg) pml4 as u64);
 }
+
+/// Освободить адресное пространство процесса: его PML4 и все таблицы
+/// user-маппингов. Ядерные записи (identity map 0-1TB и higher-half)
+/// общие с kernel pml4 — их не трогаем.
+pub unsafe fn free_address_space(pml4_phys: u64) {
+    const PS: u64 = 1 << 7; // бит huge page в PDPT/PD
+
+    let pml4 = pml4_phys as *mut PageTable;
+
+    for i in 0..512 {
+        // 0/1 — identity map, 256 — higher-half ядра. Всё остальное принадлежит процессу.
+        if i == 0 || i == 1 || i == 256 {
+            continue;
+        }
+
+        let pml4_entry = (*pml4).entries[i];
+        if pml4_entry & PAGE_PRESENT == 0 {
+            continue;
+        }
+
+        let pdpt = PageTable::entry_to_table(pml4_entry);
+        for j in 0..512 {
+            let pdpt_entry = (*pdpt).entries[j];
+            if pdpt_entry & PAGE_PRESENT == 0 || pdpt_entry & PS != 0 {
+                continue;
+            }
+
+            let pd = PageTable::entry_to_table(pdpt_entry);
+            for k in 0..512 {
+                let pd_entry = (*pd).entries[k];
+                // Пропускаем, если запись не присутствует или это 2MB huge page
+                if pd_entry & PAGE_PRESENT == 0 || pd_entry & PS != 0 {
+                    continue;
+                }
+
+                let pt = PageTable::entry_to_table(pd_entry);
+
+                // === ИСПРАВЛЕНИЕ: Проходим по записям Page Table (PT) ===
+                for m in 0..512 {
+                    let pt_entry = (*pt).entries[m];
+                    if pt_entry & PAGE_PRESENT != 0 {
+                        // Извлекаем физический адрес страницы данных (стек/код)
+                        let data_page_phys = pt_entry & 0x000F_FFFF_FFFF_F000;
+                        crate::pmm::free(data_page_phys);
+                    }
+                }
+                // ========================================================
+
+                // Освобождаем саму таблицу страниц (PT)
+                crate::pmm::free(pt as u64);
+            }
+            // Освобождаем таблицу Page Directory (PD)
+            crate::pmm::free(pd as u64);
+        }
+        // Освобождаем таблицу Page Directory Pointer Table (PDPT)
+        crate::pmm::free(pdpt as u64);
+    }
+
+    // Освобождаем сам PML4 процесса
+    crate::pmm::free(pml4_phys);
+}

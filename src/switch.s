@@ -21,6 +21,12 @@ resume_context:
     # вызывающего (syscall-стек или прерванный kernel-стек) больше не нужен.
     mov rsp, [rbx + 0xA8]
 
+    # У каждого процесса свой PML4. Ядерные записи (identity map и
+    # higher-half) в нём общие с kernel pml4, поэтому код ядра и его стек
+    # остаются доступны сразу после записи CR3.
+    mov rax, [rbx + 0xA0]
+    mov cr3, rax
+
     # iretq-фрейм, снизу вверх: SS, RSP, RFLAGS, CS, RIP.
     push qword ptr [rbx + 0x98]     # SS
     push qword ptr [rbx + 0x38]     # RSP
