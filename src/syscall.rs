@@ -103,6 +103,12 @@ pub unsafe extern "C" fn syscall_reschedule(frame: *const SyscallFrame) -> ! {
         .next_running()
         .unwrap_or(current);
     scheduler::SCHEDULER.current = next;
+
+    // Старый процесс больше не current: можно вернуть его страницы и закрыть
+    // его fd (drop Arc). Делаем это до resume_context — прерывания ещё выключены,
+    // а CR3 переключится в самом resume_context.
+    (&raw mut scheduler::SCHEDULER).as_mut().unwrap().reap();
+
     let p = scheduler::SCHEDULER.processes[next].as_ref().unwrap();
     (&raw mut crate::tss::TSS).as_mut().unwrap().rsp0 = p.kernel_stack;
 
@@ -505,11 +511,31 @@ unsafe fn sys_close(fd: u64) -> u64 {
     0
 }
 
-unsafe fn sys_exit(_code: u64) -> ! {
-    if let Some(p) = scheduler::SCHEDULER.processes[scheduler::SCHEDULER.current].as_mut() {
+unsafe fn sys_exit(_code: u64) -> u64 {
+    let current = scheduler::SCHEDULER.current;
+    if let Some(p) = scheduler::SCHEDULER.processes[current].as_mut() {
         p.state = crate::process::ProcessState::Dead;
-        core::arch::asm!("sti");
+    } else {
+        return 0;
     }
+
+    // Если есть куда переключиться — просим syscall_entry сделать это сразу.
+    // В syscall_reschedule после смены current процесс будет отдан в reap(),
+    // и его стек/таблицы страниц вернутся в PMM.
+    if (&raw const scheduler::SCHEDULER)
+        .as_ref()
+        .unwrap()
+        .next_running()
+        .is_some()
+    {
+        RESCHED_PENDING = 1;
+        return 0;
+    }
+
+    // Один завершающийся процесс — переключаться некуда. Остаёмся в ядре с
+    // включёнными прерываниями: шелл живёт в IRQ, а reap всё равно пропустит
+    // текущий процесс, пока он занимает свой kernel-стек.
+    core::arch::asm!("sti");
     loop {
         core::arch::asm!("hlt");
     }

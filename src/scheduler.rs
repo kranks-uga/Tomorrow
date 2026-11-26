@@ -90,9 +90,12 @@ impl Scheduler {
             if let Some(p) = &self.processes[i] {
                 // Жнём только мёртвые процессы — живые трогать нельзя!
                 if p.state == ProcessState::Dead {
-                    // Возвращаем ФИЗИЧЕСКИЕ страницы стеков (базовые адреса от alloc,
-                    // НЕ вершины). Кодовую страницу (fn_phys) не трогаем — это код ядра.
-                    // PML4 и таблицы user-маппингов у процесса свои — освобождаем их.
+                    // Владелец data-страниц — Process: оба стека allocated
+                    // через pmm::alloc и возвращаются здесь явно (по базовым
+                    // физическим адресам, не по вершинам из Context/TSS).
+                    // free_address_space освобождает только таблицы: PT/PD/
+                    // PDPT/PML4. Код процесса — страницы ядра, guard pmm::free
+                    // их не возьмёт.
                     pmm::free(p.kernel_stack_phys);
                     pmm::free(p.user_stack_phys);
                     vmm::free_address_space(p.pml4_phys);

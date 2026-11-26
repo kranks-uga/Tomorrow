@@ -92,8 +92,10 @@ pub unsafe fn load(pml4: *mut PageTable) {
     core::arch::asm!("mov cr3, {}", in(reg) pml4 as u64);
 }
 
-/// Освободить адресное пространство процесса: его PML4 и все таблицы
-/// user-маппингов. Ядерные записи (identity map 0-1TB и higher-half)
+/// Освободить только таблицы страниц процесса: PT/PD/PDPT и сам PML4.
+/// Data-страницы (user-стек) не трогаем — их владелец `Process`, и их
+/// возвращает `scheduler::reap()` через `user_stack_phys`. Код процесса —
+/// страницы ядра. Ядерные записи (identity map 0-1TB и higher-half)
 /// общие с kernel pml4 — их не трогаем.
 pub unsafe fn free_address_space(pml4_phys: u64) {
     const PS: u64 = 1 << 7; // бит huge page в PDPT/PD
@@ -127,17 +129,6 @@ pub unsafe fn free_address_space(pml4_phys: u64) {
                 }
 
                 let pt = PageTable::entry_to_table(pd_entry);
-
-                // === ИСПРАВЛЕНИЕ: Проходим по записям Page Table (PT) ===
-                for m in 0..512 {
-                    let pt_entry = (*pt).entries[m];
-                    if pt_entry & PAGE_PRESENT != 0 {
-                        // Извлекаем физический адрес страницы данных (стек/код)
-                        let data_page_phys = pt_entry & 0x000F_FFFF_FFFF_F000;
-                        crate::pmm::free(data_page_phys);
-                    }
-                }
-                // ========================================================
 
                 // Освобождаем саму таблицу страниц (PT)
                 crate::pmm::free(pt as u64);

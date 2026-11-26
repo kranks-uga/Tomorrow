@@ -352,17 +352,13 @@ fn cmd_kill(args: &[u8]) {
 
     let sched = unsafe { (&raw mut scheduler::SCHEDULER).as_mut().unwrap() };
 
-    // Ищем процесс по pid и помечаем Dead. Сам по себе Dead уже исключает
-    // процесс из планировщика (schedule выбирает только Running).
+    // Ищем процесс по pid и помечаем Dead (идемпотентно: повторный kill
+    // просто снова дойдёт до reap). Dead исключает процесс из планировщика.
     let mut found = false;
     for slot in sched.processes.iter_mut() {
         if let Some(p) = slot {
             if p.pid == pid {
                 found = true;
-                if p.state == ProcessState::Dead {
-                    console().write_str("already dead\n");
-                    return;
-                }
                 p.state = ProcessState::Dead;
                 break;
             }

@@ -134,8 +134,18 @@ for idx in 0..32768:
         return addr
 ```
 
+### Освобождение
+
+`pmm::free(addr)` возвращает страницу в bitmap. Защищает от double-free
+(уже свободная страница игнорируется) и не отдаёт обратно первые 1 МиБ и
+страницы ядра. Владелец data-страниц — `Process`: `scheduler::reap()` возвращает
+оба стека через `kernel_stack_phys` и `user_stack_phys`, а
+`vmm::free_address_space()` освобождает только PT/PD/PDPT/PML4 — data pages
+он не трогает. `reap()` вызывается при `exit`/переключении и на каждом тике
+таймера, поэтому `Dead`-процесс не удерживает память и открытые файлы
+(`drop(Arc)`).
+
 **Ограничения текущей реализации:**
-- Нет `free()` — страницы только выделяются, никогда не освобождаются
 - Нет SMP-защиты (один CPU — норм)
 
 ---
@@ -313,7 +323,11 @@ Process {
     pid, syscall_mask, domain, token,
     state: ProcessState,      // Running / Blocked / Dead
     kernel_stack: u64,        // вершина ядерного стека (для TSS.rsp0)
+    kernel_stack_phys: u64,   // база страницы ядерного стека — для pmm::free в reap()
+    user_stack_phys: u64,     // база страницы user-стека — для pmm::free в reap()
+    pml4_phys: u64,           // своё адресное пространство процесса
     user_regions: [(u64, u64); 2],  // код и стек — проверка user-указателей
+    fds: Vec<Option<OpenFile>>,     // Arc<Inode> освобождается при drop
     context: Context,         // сохранённые регистры
 }
 ```
@@ -340,9 +354,9 @@ Process {
 ```
 1. pmm::alloc() → kernel_stack страница (физ.)
 2. pmm::alloc() → user_stack страница (физ.)
-3. user_stack_virt = 0x0100_0000_0000 + pid * 4K, маппим с PAGE_USER
+3. user_stack_virt = 0x0100_0000_0000, маппим с PAGE_USER
 4. fn_phys = (entry - KERNEL_VIRT) & !0xFFF
-5. user_code_virt = 0x0200_0000_0000 + pid * CODE_PAGES * 4K;
+5. user_code_virt = 0x0200_0000_0000;
    маппим CODE_PAGES страниц подряд: fn_phys + i*4K → user_code_virt + i*4K
 6. user_regions = [код: CODE_PAGES страниц, стек: 1 страница]
 7. Context.rip    = user_code_virt + (entry & 0xFFF)
@@ -350,10 +364,24 @@ Process {
 9. Context.rflags = 0x202  (IF=1)
 10. Context.cs    = 0x23   (user code, DPL=3)
 11. Context.ss    = 0x1B   (user data, DPL=3)
-12. Context.cr3   = текущий CR3
+12. Context.cr3   = proc_pml4_phys (PML4 процесса)
 13. fds = [None; 3] (0/1/2 — консоль), grants — из аргумента,
     uid/gid — субъект для DAC-проверок (демо-процессы: 1000/1000)
 ```
+
+### Завершение и возврат памяти
+
+`sys_exit` и `kill` помечают процесс `Dead`. Убрать его можно только когда
+он уже не `current`: иначе kernel-стек ещё используется. Поэтому:
+
+- при `exit` `syscall_reschedule` сначала переключает `current`, затем зовёт
+  `reap()` — старый процесс освобождается сразу;
+- `kill` текущего процесса и любые пропущенные слоты убирает `reap()` из
+  таймера на следующем тике;
+- `reap()` возвращает оба стека через `pmm::free()` (по сохранённым базовым
+  физ. адресам), `vmm::free_address_space()` — только таблицы страниц,
+  а `drop(Process)` закрывает fd и освобождает `Arc<Inode>` (удалённый, но
+  открытый файл живёт до последней ссылки).
 
 ---
 
@@ -373,16 +401,20 @@ SCHEDULER: Scheduler {
 
 ### Переключение контекста (timer_do_switch в main.rs)
 
-Вызывается из `timer_handler_asm` каждые 5 тиков (≈ 5ms при 1000Hz таймере):
+Вызывается из `timer_handler_asm` на каждом тике; переключение — раз в 5 тиков
+(≈ 5ms при 1000Hz таймере):
 
 ```
 1. TICKS += 1
 2. lapic::eoi()           ← сообщаем APIC что обработали
-3. if !SCHEDULER_READY или TICKS % 5 != 0 → return null
-4. Сохраняем регистры текущего процесса из SavedRegs + iretq-фрейма в Context
-5. Ищем следующий Running процесс (round-robin)
-6. TSS.rsp0 = новый_процесс.kernel_stack
-7. return &новый_процесс.context
+3. if !SCHEDULER_READY → return null
+4. if TICKS % 5 == 0:
+     Сохраняем регистры текущего процесса из SavedRegs + iretq-фрейма в Context
+     Ищем следующий Running процесс (round-robin), current = next
+     TSS.rsp0 = новый_процесс.kernel_stack
+     next_ctx = &новый_процесс.context
+5. reap()                 ← на КАЖДОМ тике, в т.ч. без переключения
+6. return next_ctx        ← null, если переключения не было
 ```
 
 Если возвращён null — `timer.s` просто восстанавливает регистры и делает iretq в тот же процесс.

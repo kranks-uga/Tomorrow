@@ -41,9 +41,9 @@ pub struct Process {
     pub state: ProcessState,
     pub kernel_stack: u64,
     pub user_regions: [(u64, u64); 2],
-    // Базовые ФИЗИЧЕСКИЕ адреса страниц от pmm::alloc — нужны, чтобы reap()
-    // мог вернуть их в PMM. kernel_stack — это вершина (virt), освобождать
-    // по ней нельзя.
+    // Базовые ФИЗИЧЕСКИЕ адреса страниц от pmm::alloc — reap() возвращает
+    // их в PMM явно. kernel_stack/user_stack в структуре — вершины (virt),
+    // освобождать по ним нельзя; user-стек НЕ ищется через PML4.
     pub kernel_stack_phys: u64,
     pub user_stack_phys: u64,
     pub pml4_phys: u64,

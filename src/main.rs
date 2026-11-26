@@ -247,44 +247,57 @@ unsafe extern "C" fn timer_do_switch(regs: *mut SavedRegs) -> *const scheduler::
         kprint!("\n");
     }
 
-    if !SCHEDULER_READY || TICKS % 5 != 0 {
+    if !SCHEDULER_READY {
         return core::ptr::null();
     }
 
-    let current = scheduler::SCHEDULER.current;
+    // Порядок: save → current = next → reap. Переключение раз в 5 тиков,
+    // но reap зовём на КАЖДОМ тике: иначе убитый current-процесс провиснет
+    // до следующего переключающего тика, удерживая стек и таблицы.
+    let mut next_ctx: *const scheduler::Context = core::ptr::null();
 
-    if let Some(proc) = scheduler::SCHEDULER.processes[current].as_mut() {
-        proc.context.rax = (*regs).rax;
-        proc.context.rbx = (*regs).rbx;
-        proc.context.rcx = (*regs).rcx;
-        proc.context.rdx = (*regs).rdx;
-        proc.context.rbp = (*regs).rbp;
-        proc.context.rsi = (*regs).rsi;
-        proc.context.rdi = (*regs).rdi;
-        proc.context.r8 = (*regs).r8;
-        proc.context.r9 = (*regs).r9;
-        proc.context.r10 = (*regs).r10;
-        proc.context.r11 = (*regs).r11;
-        proc.context.r12 = (*regs).r12;
-        proc.context.r13 = (*regs).r13;
-        proc.context.r14 = (*regs).r14;
-        proc.context.r15 = (*regs).r15;
-        let iretq = (regs as u64 + 120) as *const u64;
-        proc.context.rip = *iretq.add(0);
-        proc.context.cs = *iretq.add(1);
-        proc.context.rflags = *iretq.add(2);
-        proc.context.rsp = *iretq.add(3);
-        proc.context.ss = *iretq.add(4);
+    if TICKS % 5 == 0 {
+        let current = scheduler::SCHEDULER.current;
+
+        if let Some(proc) = scheduler::SCHEDULER.processes[current].as_mut() {
+            proc.context.rax = (*regs).rax;
+            proc.context.rbx = (*regs).rbx;
+            proc.context.rcx = (*regs).rcx;
+            proc.context.rdx = (*regs).rdx;
+            proc.context.rbp = (*regs).rbp;
+            proc.context.rsi = (*regs).rsi;
+            proc.context.rdi = (*regs).rdi;
+            proc.context.r8 = (*regs).r8;
+            proc.context.r9 = (*regs).r9;
+            proc.context.r10 = (*regs).r10;
+            proc.context.r11 = (*regs).r11;
+            proc.context.r12 = (*regs).r12;
+            proc.context.r13 = (*regs).r13;
+            proc.context.r14 = (*regs).r14;
+            proc.context.r15 = (*regs).r15;
+            let iretq = (regs as u64 + 120) as *const u64;
+            proc.context.rip = *iretq.add(0);
+            proc.context.cs = *iretq.add(1);
+            proc.context.rflags = *iretq.add(2);
+            proc.context.rsp = *iretq.add(3);
+            proc.context.ss = *iretq.add(4);
+        }
+
+        if let Some(idx) = (*(&raw const scheduler::SCHEDULER)).next_running() {
+            scheduler::SCHEDULER.current = idx;
+            let p = scheduler::SCHEDULER.processes[idx].as_ref().unwrap();
+            (&raw mut tss::TSS).as_mut().unwrap().rsp0 = p.kernel_stack;
+            // Массив слотов фиксирован, а выбранный next — Running: reap
+            // его не тронет, указатель остаётся действительным.
+            next_ctx = &p.context as *const _;
+        }
     }
 
-    if let Some(idx) = (*(&raw const scheduler::SCHEDULER)).next_running() {
-        scheduler::SCHEDULER.current = idx;
-        let p = scheduler::SCHEDULER.processes[idx].as_ref().unwrap();
-        (&raw mut tss::TSS).as_mut().unwrap().rsp0 = p.kernel_stack;
-        return &p.context as *const _;
-    }
+    // current уже обновлён — старый процесс можно хоронить. На не-переключающих
+    // тиках next_ctx остаётся null, но reap всё равно освобождает зомби.
+    (&raw mut scheduler::SCHEDULER).as_mut().unwrap().reap();
 
-    core::ptr::null()
+    next_ctx
 }
 
 extern "C" {
