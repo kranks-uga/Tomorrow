@@ -20,7 +20,7 @@ install_packages() {
         ubuntu|debian)
             sudo apt-get update
             sudo apt-get install -y \
-                curl git build-essential \
+                curl git build-essential python3 \
                 gcc nasm grub-pc-bin \
                 grub-common xorriso \
                 grub-efi-amd64-bin \
@@ -29,7 +29,7 @@ install_packages() {
             ;;
         arch|manjaro)
             sudo pacman -Sy --noconfirm \
-                curl git base-devel \
+                curl git base-devel python3 \
                 gcc nasm grub \
                 xorriso qemu-system-x86 \
                 qemu-ui-gtk edk2-ovmf \
@@ -37,7 +37,7 @@ install_packages() {
             ;;
         fedora)
             sudo dnf install -y \
-                curl git gcc \
+                curl git gcc python3 \
                 nasm grub2-tools \
                 grub2-efi-x64-modules \
                 xorriso qemu-system-x86 \
@@ -63,15 +63,12 @@ install_rust() {
         source "$HOME/.cargo/env"
     fi
 
-    # nightly toolchain
-    rustup toolchain install nightly
-    rustup default nightly
-
-    # цель для сборки ядра
-    rustup target add x86_64-unknown-none
-
-    # компонент для сборки core
-    rustup component add rust-src
+    # Версия зафиксирована в rust-toolchain.toml: сборка не должна зависеть
+    # от того, какой nightly установлен в системе в день сборки.
+    TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+    rustup toolchain install "$TOOLCHAIN" \
+        --component rust-src --component llvm-tools-preview
+    rustup target add x86_64-unknown-none --toolchain "$TOOLCHAIN"
 }
 
 echo ""

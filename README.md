@@ -171,6 +171,21 @@ If QEMU was built without GTK, `run.sh` exposes the screen over VNC:
 `vncviewer ::1:5900`. For a native window, install `qemu-ui-gtk` (Arch/Fedora)
 or `qemu-system-gui` (Debian/Ubuntu).
 
+### Smoke test
+
+```bash
+./smoke.sh          # build + headless run (CI entry point)
+./run.sh --smoke    # run only, when tomorrow.iso is already built
+```
+
+The test boots QEMU headless, waits for the shell prompt, drives commands
+through the QEMU monitor and checks **markers** in the serial log, not the
+whole log: help, `spawn y` (exit), `kill`, `spawn p` (DAC/yield), no zombies
+in `ps` and `free pages` returning to its baseline. `\r\n` is normalized.
+There is a timeout with `trap`/`kill` and a negative-control check
+(`smoke_test.py --self-test`): the test must be able to fail. The log of a
+failed run is printed to stderr. Requires `python3`.
+
 ### Writing to real hardware
 
 ```bash

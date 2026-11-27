@@ -2,11 +2,26 @@
 set -e
 
 # Запуск tomorrow.iso в QEMU.
+# `--smoke` — headless-прогон с проверкой маркеров (см. smoke_test.py).
 #
 # Нужен UEFI (OVMF) + q35: ядро включает APIC только через XSDT (ACPI 2.0,
 # multiboot2-тег 15). SeaBIOS по умолчанию отдаёт ACPI 1.0 (тег 14) — тогда
 # APIC не поднимается, прерываний нет, клавиатура и таймер мертвы.
 # q35 даёт PCIe/MCFG, без него не найдётся xHCI.
+
+case "${1:-}" in
+    --smoke)
+        [ $# -eq 1 ] || { echo "usage: run.sh [--smoke]" >&2; exit 2; }
+        SMOKE=1
+        ;;
+    "")
+        SMOKE=0
+        ;;
+    *)
+        echo "usage: run.sh [--smoke]" >&2
+        exit 2
+        ;;
+esac
 
 OVMF_CANDIDATES=(
     /usr/share/edk2/x64/OVMF.4m.fd        # Arch
@@ -31,6 +46,13 @@ fi
 if [ ! -f tomorrow.iso ]; then
     echo "tomorrow.iso не найден — сначала ./make.sh"
     exit 1
+fi
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ "$SMOKE" -eq 1 ]; then
+    command -v python3 >/dev/null || { echo "нужен python3 для --smoke" >&2; exit 1; }
+    exec python3 "$SCRIPT_DIR/smoke_test.py" "$OVMF" "$SCRIPT_DIR/tomorrow.iso"
 fi
 
 # Окно через GTK, если QEMU собран с ним; иначе — VNC на localhost:5900.

@@ -1,3 +1,5 @@
 [toolchain]
-channel = "nightly"
+# Зафиксированная nightly: `-Zbuild-std` и `asm!` зависят от конкретной версии.
+channel = "nightly-2026-09-14"
 components = ["rust-src", "llvm-tools-preview"]
+targets = ["x86_64-unknown-none"]
