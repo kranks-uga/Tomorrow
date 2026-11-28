@@ -7,10 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Временные логи теста — в переопределяемый TMPDIR (в окружении это /tmp/opencode).
-if [ -d /tmp/opencode ]; then
-    export TMPDIR="${TMPDIR:-/tmp/opencode}"
-fi
+# Каталог логов задаём в `run.sh --smoke`, чтобы обе точки входа вели себя одинаково.
 
 cleanup() {
     status="${1:-$?}"

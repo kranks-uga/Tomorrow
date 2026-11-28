@@ -184,7 +184,9 @@ whole log: help, `spawn y` (exit), `kill`, `spawn p` (DAC/yield), no zombies
 in `ps` and `free pages` returning to its baseline. `\r\n` is normalized.
 There is a timeout with `trap`/`kill` and a negative-control check
 (`smoke_test.py --self-test`): the test must be able to fail. The log of a
-failed run is printed to stderr. Requires `python3`.
+failed run is printed to stderr. Logs go to
+`/tmp/TomorrowLog/tomorrow-smoke-*/serial.log` (override with `SMOKE_TMPDIR`).
+Requires `python3`.
 
 ### Writing to real hardware
 

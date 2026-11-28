@@ -52,6 +52,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ "$SMOKE" -eq 1 ]; then
     command -v python3 >/dev/null || { echo "нужен python3 для --smoke" >&2; exit 1; }
+    # Логи теста в отдельном каталоге. SMOKE_TMPDIR позволяет переопределить путь.
+    LOG_DIR="${SMOKE_TMPDIR:-/tmp/TomorrowLog}"
+    mkdir -p "$LOG_DIR"
+    export TMPDIR="$LOG_DIR"
     exec python3 "$SCRIPT_DIR/smoke_test.py" "$OVMF" "$SCRIPT_DIR/tomorrow.iso"
 fi
 
