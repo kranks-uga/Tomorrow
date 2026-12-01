@@ -28,12 +28,8 @@ impl Console {
         if MIRROR_SERIAL.load(Ordering::Relaxed) {
             crate::serial::try_put_byte(b);
         }
-        let max_rows = self.height / GLYPH_H;
         match b {
-            b'\n' => {
-                self.cx = 0;
-                self.cy += 1;
-            }
+            b'\n' => self.newline(),
             _ => {
                 draw_char(
                     b,
@@ -45,13 +41,42 @@ impl Console {
                 );
                 self.cx += 1;
                 if self.cx * GLYPH_W >= self.width {
-                    self.cx = 0;
-                    self.cy += 1;
+                    self.newline();
                 }
             }
         }
+    }
+
+    /// Перейти на новую строку; на последней строке сдвинуть экран вверх.
+    fn newline(&mut self) {
+        self.cx = 0;
+        self.cy += 1;
+        let max_rows = self.height / GLYPH_H;
         if self.cy >= max_rows {
-            self.clear();
+            self.scroll_up_one_row();
+            self.cy = max_rows - 1;
+        }
+    }
+
+    /// Сдвинуть содержимое фреймбуфера ровно на высоту одного глифа вверх
+    /// и залить свободную нижнюю строку чёрным.
+    fn scroll_up_one_row(&mut self) {
+        let stride = (self.pitch / 4) as usize; // u32 на строку, включая padding
+        let shift = GLYPH_H as usize;
+        let height = self.height as usize;
+        if height <= shift {
+            return;
+        }
+        unsafe {
+            // Источник лежит выше приёмника → нужен memmove-семантичный copy,
+            // copy_nonoverlapping здесь испортил бы картинку.
+            core::ptr::copy(
+                self.fb.add(shift * stride),
+                self.fb,
+                (height - shift) * stride,
+            );
+            // чистим нижние GLYPH_H строк (включая хвост height % GLYPH_H)
+            core::ptr::write_bytes(self.fb.add((height - shift) * stride), 0, shift * stride);
         }
     }
 
