@@ -12,6 +12,7 @@ use core::ptr::{addr_of, read_unaligned};
 
 mod boot;
 mod console;
+mod freelist;
 mod font;
 mod heap;
 mod hpet;
@@ -29,6 +30,7 @@ mod scheduler;
 mod serial;
 mod shell;
 mod syscall;
+mod tar;
 mod tss;
 mod vmm;
 mod xhci;

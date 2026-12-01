@@ -179,6 +179,18 @@ APIC не поднимается, прерываний нет, клавиату�
 `vncviewer ::1:5900`. Окно напрямую — пакет `qemu-ui-gtk` (Arch/Fedora)
 или `qemu-system-gui` (Debian/Ubuntu).
 
+### Тесты
+
+```bash
+cd host-tests && cargo test   # чистая логика: free-list, DAC, USTAR
+./smoke.sh                    # грузит ISO в QEMU, проверяет serial-лог
+```
+
+`host-tests` подключает модули прямо из `src/`, поэтому проверяет тот же код,
+что идёт в ядро. `smoke.sh` нужен перед прошивкой: он ловит панику и отсутствие
+маркеров загрузки. Подробности — [`host-tests/README.md`](host-tests/README.md).
+Для проверки ядра без сборки ISO есть алиасы `cargo kcheck` / `cargo kbuild`.
+
 ### Запись на реальное железо
 
 ```bash

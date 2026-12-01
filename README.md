@@ -178,6 +178,18 @@ If QEMU was built without GTK, `run.sh` exposes the screen over VNC:
 `vncviewer ::1:5900`. For a native window, install `qemu-ui-gtk` (Arch/Fedora)
 or `qemu-system-gui` (Debian/Ubuntu).
 
+### Tests
+
+```bash
+cd host-tests && cargo test   # pure logic: free-list, DAC, USTAR
+./smoke.sh                    # boot the ISO in QEMU, check the serial log
+```
+
+`host-tests` imports the modules directly from `src/`, so it exercises the same
+code that goes into the kernel. Run `smoke.sh` before flashing: it catches
+panics and missing boot markers. See [`host-tests/README.md`](host-tests/README.md).
+For a kernel-only check without building an ISO, use `cargo kcheck` / `cargo kbuild`.
+
 ### Writing to real hardware
 
 ```bash
