@@ -62,36 +62,37 @@ start64_high (higher half)
 ```
 0xFFFF_FFFF_FFFF_FFFF ┐
                        │  kernel space (недоступно user)
-0xFFFF_8000_0000_0000 ─┤  ← KERNEL_VIRT
-                       │     ядро, стеки процессов, heap
+0xFFFF_8000_0000_0000 ─┤  ← KERNEL_VIRT: ядро (пока только 2 МБ)
                        │
        ...             │  non-canonical hole
                        │
-0x0000_0200_0000_0000 ─┤  ← user code: pid * 8KB, по 2 страницы на процесс
-                       │     (физ. страницы функции ядра process_*)
+0x0000_0200_0000_0000 ─┤  ← user code: CODE_PAGES = 2 страницы
+                       │     (физ. страницы функций ядра process_*)
                        │
-0x0000_0100_0000_0000 ─┤  ← user stack: pid * 4KB, по 1 странице (PAGE_USER)
+0x0000_0100_0000_0000 ─┤  ← user stack: 1 страница (PAGE_USER)
                        │
 0x0000_0000_0000_0000  ┘
 ```
 
-Все процессы делят один pml4, поэтому user-адреса разводятся по pid:
+У каждого процесса **свой PML4**, поэтому пользовательские адреса одинаковы
+у всех, а изоляцию даёт переключение CR3 в `resume_context`:
 
-| Регион | Адрес процесса | Размер |
+| Регион | Адрес в каждом процессе | Размер |
 |---|---|---|
-| код | `0x0200_0000_0000 + pid * CODE_PAGES * 4K` | `CODE_PAGES` = 2 страницы |
-| стек | `0x0100_0000_0000 + pid * 4K` | 1 страница |
+| код | `0x0200_0000_0000` | `CODE_PAGES` = 2 страницы |
+| стек | `0x0100_0000_0000` | 1 страница |
 
-Код мапится **двумя** страницами: функция-программа короче 4 КБ, но может
-начинаться у конца физической страницы и продолжаться на следующей (с одной
-страницей это давало `#PF` с `err=0x14` — выборка инструкции из незамапленной
-страницы). Шаг по pid равен размеру региона, иначе вторая страница кода
-pid N совпала бы с первой pid N+1.
+При создании процесса (`Process::new`) в его PML4 копируются записи `[0]` и
+`[1]` ядерного PML4 (identity map 0–1 ТБ) и `[256]` (higher-half); затем
+мапятся user-стек и **две** страницы кода с флагами `WRITABLE | USER`.
+Две страницы нужны, потому что функция-программа может начинаться у конца
+физической страницы и продолжаться на следующей (с одной страницей был `#PF`
+с `err=0x14` при выборке инструкции).
 
-Это временная схема (хак `pid * шаг`): она уходит в треках C/D, когда
-программы станут ELF-файлами в своих страницах и у процессов появится
-свой CR3. Кодовые страницы — это страницы **ядра**, замапленные как
-`WRITABLE | USER`: процесс может читать и менять соседний код ядра.
+Старый хак `pid * шаг` убран: виртуальные адреса не зависят от pid. Код
+по-прежнему физически лежит в страницах **ядра** и мапится как
+`WRITABLE | USER` — процесс может менять свой код, пока даже код ядра.
+W^X появится вместе с настоящими ELF-программами (треки C и G.2).
 
 Физический адрес ↔ виртуальный:
 - kernel: `virt = phys + 0xFFFF_8000_0000_0000`
@@ -174,10 +175,11 @@ PML4 (CR3) → PDPT → PD → PT → физ. страница
 ### API
 
 ```rust
-pml4.map(virt, phys, flags)  // замапить одну страницу
+pml4.map(virt, phys, flags)          // замапить одну страницу
+vmm::free_address_space(pml4_phys)   // освободить PT/PD/PDPT/PML4 процесса
 ```
 
-**Важно:** флаг `PAGE_USER` пробрасывается на все промежуточные уровни (PML4→PDPT→PD), иначе CPU заблокирует доступ из ring-3 при обходе таблиц.
+**Важно:** флаг `PAGE_USER` пробрасывается на все промежуточные уровни (PML4→PDPT→PD), иначе CPU заблокирует доступ из ring-3 при обходе таблиц. `free_address_space()` возвращает только таблицы; data-страницы (код и стек) освобождает владелец — `Process` через `scheduler::reap()`.
 
 ### Как получить pml4
 
@@ -354,20 +356,26 @@ Process {
 ```
 1. pmm::alloc() → kernel_stack страница (физ.)
 2. pmm::alloc() → user_stack страница (физ.)
-3. user_stack_virt = 0x0100_0000_0000, маппим с PAGE_USER
-4. fn_phys = (entry - KERNEL_VIRT) & !0xFFF
-5. user_code_virt = 0x0200_0000_0000;
+3. pmm::alloc() → PML4 процесса; записи [0], [1], [256] копируются из
+   ядерного PML4 (identity map и higher-half)
+4. user_stack_virt = 0x0100_0000_0000, маппим с PAGE_WRITABLE | PAGE_USER
+5. fn_phys = (entry - KERNEL_VIRT) & !0xFFF
+6. user_code_virt = 0x0200_0000_0000;
    маппим CODE_PAGES страниц подряд: fn_phys + i*4K → user_code_virt + i*4K
-6. user_regions = [код: CODE_PAGES страниц, стек: 1 страница]
-7. Context.rip    = user_code_virt + (entry & 0xFFF)
-8. Context.rsp    = user_stack_virt + 4K
-9. Context.rflags = 0x202  (IF=1)
-10. Context.cs    = 0x23   (user code, DPL=3)
-11. Context.ss    = 0x1B   (user data, DPL=3)
-12. Context.cr3   = proc_pml4_phys (PML4 процесса)
-13. fds = [None; 3] (0/1/2 — консоль), grants — из аргумента,
+   с флагами PAGE_WRITABLE | PAGE_USER
+7. user_regions = [код: CODE_PAGES страниц, стек: 1 страница]
+8. Context.rip    = user_code_virt + (entry & 0xFFF)
+9. Context.rsp    = user_stack_virt + 4K
+10. Context.rflags = 0x202  (IF=1)
+11. Context.cs    = 0x23   (user code, DPL=3)
+12. Context.ss    = 0x1B   (user data, DPL=3)
+13. Context.cr3   = proc_pml4_phys (PML4 процесса)
+14. fds = [None; 3] (0/1/2 — консоль), grants — из аргумента,
     uid/gid — субъект для DAC-проверок (демо-процессы: 1000/1000)
 ```
+
+Адреса из шагов 4–6 одинаковы для всех процессов: раньше они сдвигались на
+`pid * шаг`, теперь изоляцию обеспечивает только `cr3`.
 
 ### Завершение и возврат памяти
 
@@ -405,17 +413,22 @@ SCHEDULER: Scheduler {
 (≈ 5ms при 1000Hz таймере):
 
 ```
-1. TICKS += 1
-2. lapic::eoi()           ← сообщаем APIC что обработали
-3. if !SCHEDULER_READY → return null
-4. if TICKS % 5 == 0:
+1. TICKS += 1; lapic::eoi()   ← сообщаем APIC, что прерывание обработано
+2. xhci::poll_hid()           ← опрос HID-клавиатуры с таймера
+3. сторож GDT3               ← печатает изменение дескриптора user-data
+4. if !SCHEDULER_READY → return null   (до запуска первого процесса)
+5. if TICKS % 5 == 0:
      Сохраняем регистры текущего процесса из SavedRegs + iretq-фрейма в Context
-     Ищем следующий Running процесс (round-robin), current = next
-     TSS.rsp0 = новый_процесс.kernel_stack
+     next_running(): следующий процесс со статусом Running (round-robin)
+     current = next; TSS.rsp0 = новый_процесс.kernel_stack
      next_ctx = &новый_процесс.context
-5. reap()                 ← на КАЖДОМ тике, в т.ч. без переключения
-6. return next_ctx        ← null, если переключения не было
+6. reap()                 ← на КАЖДОМ тике: стеки + таблицы страниц зомби
+7. return next_ctx        ← null, если переключения не было
 ```
+
+`next_running()` (`src/scheduler.rs`) пропускает всё, что не `Running`;
+`ProcessState::Blocked` пока объявлен, но не используется, так что сейчас
+переключаются все процессы подряд.
 
 Если возвращён null — `timer.s` просто восстанавливает регистры и делает iretq в тот же процесс.
 Если возвращён Context — `timer.s` прыгает в `resume_context` (switch.s),
@@ -487,8 +500,10 @@ Syscall-стек бросается — процесс продолжает с �
 | 1 | SYS_WRITE | fd, buf, len |
 | 2 | SYS_OPEN | path_ptr, path_len, flags |
 | 3 | SYS_CLOSE | fd |
+| 21 | SYS_ACCESS | path_ptr, path_len, mode |
 | 24 | SYS_YIELD | — |
 | 60 | SYS_EXIT | code |
+| 90 | SYS_CHMOD | path_ptr, path_len, mode |
 
 Возвраты, errno, флаги `open` и модель прав на файлы — в [syscalls.md](syscalls.md).
 
@@ -500,38 +515,46 @@ Syscall-стек бросается — процесс продолжает с �
 
 ```
 GRUB → start32 → start64 → start64_high → kernel_main
-  ├── Console (framebuffer)
-  ├── IDT::init
-  ├── PIC::disable
-  ├── PMM::init (читает memory map из multiboot2)
-  ├── TSS::init (новый GDT с дескриптором TSS, ltr 0x28)
-  ├── Heap::init
-  ├── VMM: маппим доп. страницы (в т.ч. страницу кода process_a с PAGE_USER)
-  ├── Syscall::init (MSR)
-  ├── ACPI: парсим XSDT → MADT → HPET
-  ├── LAPIC::enable, IO APIC redirect, sti
-  ├── Process::new(process_a) → SCHEDULER.add_process
-  ├── kprint!("Scheduler ok")
-  └── start_first_process_ring3 → resume_context → iretq → process_a в ring-3
+  ├── serial::init()              ← раньше всего: bootlog виден с первого шага
+  ├── Console (framebuffer), IDT::init, PIC::disable
+  ├── PMM::init (memory map из multiboot2; модуль initrd помечен занятым)
+  ├── TSS::init (GDT с дескриптором TSS, ltr 0x28)
+  ├── Heap::init (1 МБ), ramfs::init() (tar → ROOT)
+  ├── VMM: доп. страницы ядра, Syscall::init (MSR)
+  ├── ACPI: XSDT → MADT → HPET; LAPIC::enable, IO APIC redirect, sti
+  ├── keyboard::init(), xhci::init() (HID-клавиатура)
+  ├── Process::new(process_a), Process::new(process_b) → SCHEDULER.add_process
+  ├── bootlog!("Scheduler ok")
+  └── cli → SCHEDULER_READY = true → shell::init()
+      → start_first_process_ring3 → resume_context → iretq → process_a в ring-3
 ```
 
-> `SCHEDULER_READY` пока = false → таймер не переключает процессы, только делает EOI.
+`cli` перед `SCHEDULER_READY = true` обязателен: иначе таймер может сохранить
+ядровой RIP в `context.rip` до первого `iretq`, и первый переход в ring-3
+упадёт по `#PF`. Прерывания включаются сами — `resume_context` кладёт
+`RFLAGS = 0x202`.
 
-### Работа process_a
+### Работа process_a и process_b
+
+Обе стартовые «программы» — функции ядра (`naked fn`), чьи физические
+страницы замаплены в user-пространство с `WRITABLE | USER`:
 
 ```
-process_a (ring-3, naked fn):
-  syscall(SYS_WRITE, fd=1, buf="U3\n", len=3)  ← один раз при старте
-    → syscall_entry (ring-0)
-    → syscall_handler → sys_write → Console::write_str("U3\n")
-    → sysretq → ring-3
-  jmp .   ← бесконечный цикл (больше syscall не вызывает)
-
-каждые N тиков таймера:
-  прерывание 0x20 → timer_handler_asm
-    → timer_do_switch (SCHEDULER_READY=false → EOI, return null)
-    → .restore: fix SS.RPL, iretq обратно в process_a
+process_a: write(1, "U3\n", 3) → jmp .     (бесконечный цикл)
+process_b: write(1, "B\n", 2)  → jmp .
 ```
+
+Из ring-3 вызов идёт через `syscall_entry` → `syscall_handler` → `sys_write`
+→ `shell::program_output` (line discipline) → `Console::write_str`, затем
+`sysretq`. Настоящего ELF-процесса пока нет:
+команды шелла `spawn p/f/w/x/r/y` создают процессы ровно из таких же функций
+ядра, но со своими grants, `uid/gid` и маской syscall.
+
+Каждые 5 тиков таймера (при `SCHEDULER_READY = true`) `timer_do_switch`
+сохраняет контекст текущего процесса, выбирает следующего `Running` через
+`next_running()`, обновляет `TSS.rsp0` и уходит в `resume_context` с новым
+`Context` (включая `cr3`). На не-переключающих тиках он только делает EOI,
+опрос HID и `reap()`.
 
 ---
 
