@@ -21,7 +21,7 @@ Linux-бинарей. Детальный план файловой систем�
 | Процессы ring 3 | **свой PML4 на процесс** (ядерные записи [0, 1, 256] скопированы), виртуальные адреса кода и стека одинаковы у всех. Но код по-прежнему = функции ядра, замапленные `WRITABLE\|USER` |
 | Планировщик | round-robin, 64 слота; `next_running()` пропускает не-`Running`, `reap()` вызывается на каждом тике. `ProcessState::Blocked` объявлен, но нигде не выставляется |
 | Syscalls | read / write / open / close / access / chmod / yield / exit; ошибки `-errno` как в Linux; grants + Unix DAC `rwx` (см. `md/syscalls.md`); `syscall_mask` проверяется, `domain`/`token` пока нет |
-| Консоль | framebuffer + PSF2; **скролл вверх на строку глифов** через `memmove` (`md/console.md`), `clear()` — только явная команда |
+| Консоль | framebuffer + PSF2, 24/32 bpp; скролл на строку глифов через текстовый backbuffer в RAM (без чтения WC framebuffer, `md/console.md`), `clear()` — только явная команда |
 | Шелл | команды, line discipline (`program_output`), `spawn`/`kill`, тестовые программы `p/f/w/x/r/y` |
 | USB / xHCI | работает на железе: хабы + TT, boot-клавиатура; опрос HID с таймера |
 | Serial COM1 | готово: TX 115200 8N1, boot-лог, паники, `unknown syscall`, зеркало консоли (`md/serial.md`) |

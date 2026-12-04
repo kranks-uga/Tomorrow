@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::font::{draw_char, GLYPH_H, GLYPH_W};
+use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Дублировать ли экран в COM1. Включается шеллом: boot-лог уже пишется
 /// в serial через `bootlog!`, и зеркалирование с загрузки дало бы дубли.
-/// Нужно для headless-демонстрации: `-serial file:...` показывает ровно то,
-/// что видно на экране.
 static MIRROR_SERIAL: AtomicBool = AtomicBool::new(false);
 
 pub fn enable_serial_mirror() {
@@ -13,70 +13,188 @@ pub fn enable_serial_mirror() {
 }
 
 pub struct Console {
-    pub fb: *mut u32,
-    pub pitch: u32,
-    pub width: u32,
-    pub height: u32,
-    pub cx: u32, // текущая колонка в символах
-    pub cy: u32, // текущая строка в символах
+    pub fb: *mut u8, // база линейного framebuffer (identity-mapped)
+    pub pitch: u32,  // байт на строку пикселей (может быть > width*bpp/8)
+    pub width: u32,  // ширина в пикселях
+    pub height: u32, // высота в пикселях
+    pub bpp: u32,    // 24 или 32 — GRUB может не выполнить запрос на 32
+    pub cx: u32,     // курсор: колонка в СИМВОЛАХ (не пикселях)
+    pub cy: u32,     // курсор: строка в символах
+    /// Теневой буфер в обычной RAM (pitch * height байт).
+    /// Framebuffer на реальном железе — MMIO/WC: запись нормальная, чтение
+    /// очень медленное. Все изменения делаем в shadow, а в FB отправляем
+    /// contiguous memcpy. Это убирает и чтение из FB, и россыпь мелких записей.
+    shadow: Vec<u8>,
 }
 
 unsafe impl Send for Console {}
 
 impl Console {
+    pub fn new(fb: u64, pitch: u32, width: u32, height: u32, bpp: u32) -> Self {
+        Self {
+            fb: fb as *mut u8,
+            pitch,
+            width,
+            height,
+            bpp,
+            cx: 0,
+            cy: 0,
+            shadow: Vec::new(),
+        }
+    }
+
+    fn rows(&self) -> u32 {
+        self.height / GLYPH_H
+    }
+
+    fn cols(&self) -> u32 {
+        self.width / GLYPH_W
+    }
+
+    fn bytes_pp(&self) -> usize {
+        (self.bpp / 8) as usize
+    }
+
+    /// Фреймбуфер пригоден для вывода: 24 или 32 bpp, строка вмещает пиксели.
+    fn usable(&self) -> bool {
+        let bytes_pp = self.bytes_pp();
+        !self.fb.is_null()
+            && (bytes_pp == 3 || bytes_pp == 4)
+            && self.width >= GLYPH_W
+            && self.height >= GLYPH_H
+            && self.pitch as usize / bytes_pp >= self.width as usize
+    }
+
+    /// Выделить теневой буфер после инициализации кучи.
+    pub fn init_backbuffer(&mut self) {
+        let n = self.pitch as usize * self.height as usize;
+        if n > 0 && self.shadow.len() != n {
+            self.shadow = vec![0u8; n];
+        }
+    }
+
+    fn has_shadow(&self) -> bool {
+        !self.shadow.is_empty()
+    }
+
+    /// Скопировать прямоугольник из shadow в реальный framebuffer.
+    fn flush_rect(&self, x: u32, y: u32, w: u32, h: u32) {
+        if !self.has_shadow() || !self.usable() {
+            return;
+        }
+        let bpp = self.bytes_pp();
+        let row_bytes = (w as usize).saturating_mul(bpp);
+        let max_x = x.saturating_add(w).min(self.width);
+        let actual = (max_x.saturating_sub(x) as usize).saturating_mul(bpp);
+        let bytes = actual.min(row_bytes);
+        for row in 0..h {
+            let py = y + row;
+            if py >= self.height {
+                break;
+            }
+            let off = py as usize * self.pitch as usize + x as usize * bpp;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.shadow.as_ptr().add(off),
+                    self.fb.add(off),
+                    bytes,
+                );
+            }
+        }
+    }
+
+    /// Нарисовать глиф в shadow (если есть) или прямо в FB.
+    fn draw_glyph(&mut self, c: u8, cx: u32, cy: u32) {
+        let x = cx * GLYPH_W;
+        let y = cy * GLYPH_H;
+        let target = if self.has_shadow() {
+            self.shadow.as_mut_ptr()
+        } else {
+            self.fb
+        };
+        draw_char(c, x, y, 0xFFFFFF, 0x000000, target, self.pitch, self.bpp);
+        if self.has_shadow() {
+            self.flush_rect(x, y, GLYPH_W, GLYPH_H);
+        }
+    }
+
+    fn clear_cell(&mut self, cx: u32, cy: u32) {
+        let x = cx * GLYPH_W;
+        let y = cy * GLYPH_H;
+        let target = if self.has_shadow() {
+            self.shadow.as_mut_ptr()
+        } else {
+            self.fb
+        };
+        // Пробел — пустой глиф, но draw_char зальёт фон всей клетки.
+        draw_char(b' ', x, y, 0xFFFFFF, 0x000000, target, self.pitch, self.bpp);
+        if self.has_shadow() {
+            self.flush_rect(x, y, GLYPH_W, GLYPH_H);
+        }
+    }
+
     pub fn write_byte(&mut self, b: u8) {
         if MIRROR_SERIAL.load(Ordering::Relaxed) {
             crate::serial::try_put_byte(b);
         }
+        if !self.usable() {
+            return;
+        }
         match b {
             b'\n' => self.newline(),
             _ => {
-                draw_char(
-                    b,
-                    self.cx * GLYPH_W,
-                    self.cy * GLYPH_H,
-                    0xFFFFFF,
-                    self.fb,
-                    self.pitch,
-                );
+                let (cx, cy) = (self.cx, self.cy);
+                self.draw_glyph(b, cx, cy);
                 self.cx += 1;
-                if self.cx * GLYPH_W >= self.width {
+                if self.cx >= self.cols() {
                     self.newline();
                 }
             }
         }
     }
 
-    /// Перейти на новую строку; на последней строке сдвинуть экран вверх.
     fn newline(&mut self) {
         self.cx = 0;
         self.cy += 1;
-        let max_rows = self.height / GLYPH_H;
+        let max_rows = self.rows();
+        if max_rows == 0 {
+            self.cy = 0;
+            return;
+        }
         if self.cy >= max_rows {
             self.scroll_up_one_row();
             self.cy = max_rows - 1;
         }
     }
 
-    /// Сдвинуть содержимое фреймбуфера ровно на высоту одного глифа вверх
-    /// и залить свободную нижнюю строку чёрным.
+    /// Сдвинуть экран на одну текстовую строку.
     fn scroll_up_one_row(&mut self) {
-        let stride = (self.pitch / 4) as usize; // u32 на строку, включая padding
         let shift = GLYPH_H as usize;
         let height = self.height as usize;
         if height <= shift {
             return;
         }
+        let row_bytes = self.pitch as usize;
+        let total = height * row_bytes;
+        let shift_bytes = shift * row_bytes;
+
+        if self.has_shadow() {
+            // Всё в обычной RAM: быстро.
+            self.shadow.copy_within(shift_bytes..total, 0);
+            for b in &mut self.shadow[total - shift_bytes..total] {
+                *b = 0;
+            }
+            // Один contiguous memcpy в framebuffer — только запись.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.shadow.as_ptr(), self.fb, total);
+            }
+            return;
+        }
+
+        // Fallback до кучи: memmove по framebuffer (медленно на WC/MMIO).
         unsafe {
-            // Источник лежит выше приёмника → нужен memmove-семантичный copy,
-            // copy_nonoverlapping здесь испортил бы картинку.
-            core::ptr::copy(
-                self.fb.add(shift * stride),
-                self.fb,
-                (height - shift) * stride,
-            );
-            // чистим нижние GLYPH_H строк (включая хвост height % GLYPH_H)
-            core::ptr::write_bytes(self.fb.add((height - shift) * stride), 0, shift * stride);
+            core::ptr::copy(self.fb.add(shift_bytes), self.fb, total - shift_bytes);
+            core::ptr::write_bytes(self.fb.add(total - shift_bytes), 0, shift_bytes);
         }
     }
 
@@ -87,37 +205,35 @@ impl Console {
     }
 
     pub fn backspace(&mut self) {
-        if self.cx == 0 && self.cy == 0 {
-            return; // в самом начале — стирать нечего
+        if !self.usable() {
+            return;
         }
         if self.cx > 0 {
             self.cx -= 1;
-        } else {
+        } else if self.cy > 0 {
             self.cy -= 1;
-            self.cx = self.width / GLYPH_W - 1;
+            self.cx = self.cols().saturating_sub(1);
+        } else {
+            return;
         }
-        // затереть символ на новой позиции: пробел в шрифте — пустой глиф,
-        // draw_char(' ') не сбросит ни одного пикселя, поэтому заливаем всю
-        // ячейку фоновым цветом вручную.
-        let x0 = self.cx * GLYPH_W;
-        let y0 = self.cy * GLYPH_H;
-        let stride = self.pitch / 4;
-        for row in 0..GLYPH_H {
-            for col in 0..GLYPH_W {
-                let px = x0 + col;
-                let py = y0 + row;
-                unsafe {
-                    *self.fb.add((py * stride + px) as usize) = 0x000000;
-                }
-            }
-        }
+        let (cx, cy) = (self.cx, self.cy);
+        self.clear_cell(cx, cy);
     }
 
     pub fn clear(&mut self) {
-        let pixels = self.pitch / 4 * self.height;
-        for i in 0..pixels {
+        let total = self.pitch as usize * self.height as usize;
+        if self.has_shadow() {
+            for b in &mut self.shadow[..total] {
+                *b = 0;
+            }
+            if self.usable() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.shadow.as_ptr(), self.fb, total);
+                }
+            }
+        } else if self.usable() {
             unsafe {
-                *self.fb.add(i as usize) = 0x000000;
+                core::ptr::write_bytes(self.fb, 0, total);
             }
         }
         self.cx = 0;
