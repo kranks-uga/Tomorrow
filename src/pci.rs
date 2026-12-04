@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::CONSOLE;
 
-pub unsafe fn enumerate(base: u64) {
-    for bus in 0u64..256 {
+/// Логируем PCI-устройства в serial, не на экран: на реальном железе
+/// enumeration даёт десятки строк, а скролл framebuffer на каждый перенос
+/// строки заметно замедляет загрузку.
+pub unsafe fn enumerate(base: u64, start_bus: u64, end_bus: u64) {
+    for bus in start_bus..=end_bus {
         for dev in 0u64..32 {
             for fun in 0u64..8 {
                 let addr = base + ((bus << 20) | (dev << 15) | (fun << 12));
@@ -14,18 +16,10 @@ pub unsafe fn enumerate(base: u64) {
                 let subclass = *((addr + 0x0A) as *const u8);
                 let id = *(addr as *const u32);
                 let device = (id >> 16) as u16;
-                crate::kprint!("PCI ");
-                crate::write_hex!(bus);
-                crate::kprint!(":");
-                crate::write_hex!(dev);
-                crate::kprint!(" ");
-                crate::write_hex!(vendor as u64);
-                crate::kprint!(":");
-                crate::write_hex!(device as u64);
-                crate::kprint!(" cl=");
-                crate::write_hex!(class as u64);
-                crate::write_hex!(subclass as u64);
-                crate::kprint!("\n");
+                crate::sprintln!(
+                    "PCI {:02x}:{:02x}.{} {:04x}:{:04x} cl={:02x}{:02x}",
+                    bus, dev, fun, vendor, device, class, subclass
+                );
             }
         }
     }
@@ -71,13 +65,13 @@ unsafe fn xhci_os_handoff(addr: u64) {
                 }
                 timeout -= 1;
                 if timeout == 0 {
-                    crate::kprint!("xhci: BIOS handoff timeout\n");
+                    crate::sprintln!("xhci: BIOS handoff timeout");
                     break;
                 }
                 core::arch::asm!("pause");
             }
 
-            crate::kprint!("xhci: OS handoff done\n");
+            crate::sprintln!("xhci: OS handoff done");
 
             // Отключаем SMI — биты в USBLEGCTLSTS (offset +4 от USBLEGSUP)
             // Сбрасываем все SMI enable биты (биты 0..12)
@@ -94,8 +88,8 @@ unsafe fn xhci_os_handoff(addr: u64) {
     }
 }
 
-pub unsafe fn find_xhci(base: u64) -> Option<u64> {
-    for bus in 0u64..256 {
+pub unsafe fn find_xhci(base: u64, start_bus: u64, end_bus: u64) -> Option<u64> {
+    for bus in start_bus..=end_bus {
         for dev in 0u64..32 {
             for fun in 0u64..8 {
                 let addr = base + ((bus << 20) | (dev << 15) | (fun << 12));
@@ -113,11 +107,7 @@ pub unsafe fn find_xhci(base: u64) -> Option<u64> {
                     let bar0_hi = *((addr + 0x14) as *const u32) as u64;
                     let bar0 = ((bar0_hi << 32) | bar0_lo) & !0xF;
 
-                    crate::kprint!("xhci: found at bus=");
-                    crate::write_hex!(bus);
-                    crate::kprint!(" bar0=");
-                    crate::write_hex!(bar0);
-                    crate::kprint!("\n");
+                    crate::sprintln!("xhci: found at bus={:#x} bar0={:#x}", bus, bar0);
 
                     // Передаём управление от BIOS к ОС перед возвратом
                     xhci_os_handoff(bar0);

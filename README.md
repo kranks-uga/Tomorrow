@@ -6,7 +6,7 @@
 
 **English** | [Русский](README.ru.md)
 
-A secure x86-64 operating system written in Rust (no_std), with a mandatory access control model, compartment-based process isolation, and Linux ABI compatibility.
+An experimental x86-64 operating system written in Rust (no_std), with a hybrid permission model (capability grants + Unix DAC), isolated per-process address spaces, and partial Linux syscall-number compatibility.
 
 **Original idea by:** Kirill Repin
 
@@ -42,9 +42,16 @@ Processes are grouped into **compartments** — isolated groups that cannot see 
                 └──────────┘    permitted data
 ```
 
+> **Status:** address-space isolation (a per-process PML4) and syscall masking
+> are implemented. Compartments, brokers, and the `domain`/`token` fields are
+> the target model, not implemented yet.
+
 ### Linux ABI compatibility
 
-System call numbers match Linux x86-64. The goal is to run existing Linux binaries without recompilation, while enforcing Tomorrow's own security model in the kernel.
+Basic system call numbers match Linux x86-64. The goal is to run existing
+Linux binaries without recompilation. So far only the numbers match: the
+signatures are different (e.g. `open(path_ptr, path_len, flags)`), so Linux
+binaries do not run yet; see [`md/plan-os.md`](md/plan-os.md), track F.
 
 ---
 
@@ -55,7 +62,7 @@ System call numbers match Linux x86-64. The goal is to run existing Linux binari
 | Multiboot2 boot (GRUB2) | done |
 | Higher-half kernel (`0xFFFF800000000000`) | done |
 | PMM — physical page bitmap (up to 8 GB) | done |
-| VMM — 4-level page tables (4 KB pages) | done |
+| VMM — 4-level page tables (4 KB pages), per-process PML4 | done |
 | Heap — free-list allocator (first-fit) | done |
 | IDT + APIC (Local + IO APIC via ACPI MADT) | done |
 | TSS + GDT (kernel/user segments) | done |
@@ -64,7 +71,7 @@ System call numbers match Linux x86-64. The goal is to run existing Linux binari
 | Ring-3 userspace (iretq) | done |
 | SYSCALL/SYSRET (MSR-based) | done |
 | PS/2 keyboard | done |
-| Framebuffer console + PSF font | done |
+| Framebuffer console + PSF font + line scrolling | done |
 | PCI/PCIe enumeration (MCFG) | done |
 | xHCI USB (driver + USB keyboard) | done |
 | Interactive shell | done |
@@ -171,14 +178,19 @@ If QEMU was built without GTK, `run.sh` exposes the screen over VNC:
 `vncviewer ::1:5900`. For a native window, install `qemu-ui-gtk` (Arch/Fedora)
 or `qemu-system-gui` (Debian/Ubuntu).
 
-### Smoke test
+### Tests
 
 ```bash
-./smoke.sh          # build + headless run (CI entry point)
-./run.sh --smoke    # run only, when tomorrow.iso is already built
+cd host-tests && cargo test   # pure logic: free-list, DAC, USTAR
+./smoke.sh                    # build + headless run (CI entry point)
+./run.sh --smoke              # run only, when tomorrow.iso is already built
 ```
 
-The test boots QEMU headless, waits for the shell prompt, drives commands
+`host-tests` imports the modules directly from `src/`, so it exercises the same
+code that goes into the kernel. For a kernel-only check without building an ISO,
+use `cargo kcheck` / `cargo kbuild`. See [`host-tests/README.md`](host-tests/README.md).
+
+The smoke test boots QEMU headless, waits for the shell prompt, drives commands
 through the QEMU monitor and checks **markers** in the serial log, not the
 whole log: help, `spawn y` (exit), `kill`, `spawn p` (DAC/yield), no zombies
 in `ps` and `free pages` returning to its baseline. `\r\n` is normalized.

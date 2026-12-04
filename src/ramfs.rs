@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::shell::parse_octal;
+use crate::tar::parse_octal;
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::cmp::min;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};

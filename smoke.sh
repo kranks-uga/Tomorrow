@@ -30,3 +30,4 @@ python3 "$SCRIPT_DIR/smoke_test.py" --self-test
 timeout --kill-after=5s 180s ./run.sh --smoke &
 SMOKE_PID=$!
 wait "$SMOKE_PID"
+

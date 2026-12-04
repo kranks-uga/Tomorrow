@@ -11,6 +11,8 @@ rustflags = [
     "-C", "code-model=large",
 ]
 
-[unstable]
-build-std = ["core", "compiler_builtins", "alloc"]
-build-std-features = ["compiler-builtins-mem"]
+# `build-std` нельзя держать здесь: он ломает хост-таргет для host-tests
+# (дубли lang item `core`). Ядро собирается через make.sh или алиасы ниже.
+[alias]
+kcheck = "check -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem"
+kbuild = "build -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem"

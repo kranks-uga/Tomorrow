@@ -1,5 +1,6 @@
 # Сборочные артефакты Rust
 /target
+/host-tests/target
 
 # Образ и собранное ядро
 tomorrow.iso

@@ -12,6 +12,7 @@ use core::ptr::{addr_of, read_unaligned};
 
 mod boot;
 mod console;
+mod freelist;
 mod font;
 mod heap;
 mod hpet;
@@ -29,6 +30,7 @@ mod scheduler;
 mod serial;
 mod shell;
 mod syscall;
+mod tar;
 mod tss;
 mod vmm;
 mod xhci;
@@ -774,14 +776,15 @@ pub extern "C" fn kernel_main(boot_info: u64) -> ! {
             8 => {
                 let fb = unsafe { &*(ptr as *const MbFramebuffer) };
                 unsafe {
-                    CONSOLE = Some(Console {
-                        fb: fb.addr as *mut u32,
-                        pitch: fb.pitch,
-                        width: fb.width,
-                        height: fb.height,
-                        cx: 0,
-                        cy: 0,
-                    });
+                    CONSOLE = Some(Console::new(
+                        fb.addr, fb.pitch, fb.width, fb.height, fb.bpp as u32,
+                    ));
+                    // Геометрия фреймбуфера нужна при разборе "сломалась консоль
+                    // на железе": serial жив даже если экран пуст.
+                    sprintln!(
+                        "FB: addr={:#x} pitch={} {}x{} bpp={}",
+                        fb.addr, fb.pitch, fb.width, fb.height, fb.bpp
+                    );
                     (&raw mut CONSOLE)
                         .as_mut()
                         .unwrap()
@@ -840,9 +843,23 @@ pub extern "C" fn kernel_main(boot_info: u64) -> ! {
     );
 
     // === HEAP ===
-    let heap_start = unsafe { pmm::alloc_pages(256) }; // 256 страниц = 1 MB
-    heap::HEAP.init(heap_start, 256 * 4096);
+    // Теневой framebuffer в RAM: pitch*height байт (например ~8.3 МБ для 1080p).
+    // Плюс запас под обычные аллокации ядра.
+    let fb_bytes = unsafe {
+        (&raw mut CONSOLE)
+            .as_mut()
+            .and_then(|o| o.as_mut())
+            .map(|c| c.pitch as usize * c.height as usize)
+            .unwrap_or(0)
+    };
+    let heap_bytes = fb_bytes.saturating_add(4 * 1024 * 1024);
+    let heap_pages = ((heap_bytes + 4095) / 4096).max(256);
+    let heap_start = unsafe { pmm::alloc_pages(heap_pages) };
+    heap::HEAP.init(heap_start, heap_pages as u64 * 4096);
     heap::self_test();
+    if let Some(c) = unsafe { (&raw mut CONSOLE).as_mut().and_then(|o| o.as_mut()) } {
+        c.init_backbuffer();
+    }
     bootlog!("HEAP ok\n");
     ramfs::init();
 
@@ -887,14 +904,31 @@ pub extern "C" fn kernel_main(boot_info: u64) -> ! {
             let sig = unsafe { &*(entry_addr as *const [u8; 4]) };
 
             if sig == b"MCFG" {
-                let mcfg_base =
-                    unsafe { core::ptr::read_unaligned((entry_addr + 44) as *const u64) };
-                kprint!("MCFG: ");
-                write_hex!(mcfg_base);
-                kprint!("\n");
-                sprintln!("MCFG: {:#x}", mcfg_base);
-                unsafe { pci::enumerate(mcfg_base) };
-                xhci_bar_phys = unsafe { pci::find_xhci(mcfg_base) };
+                let mcfg_len =
+                    unsafe { core::ptr::read_unaligned((entry_addr + 4) as *const u32) } as u64;
+                let mut off = 44u64;
+                while off + 16 <= mcfg_len {
+                    let mcfg_base =
+                        unsafe { core::ptr::read_unaligned((entry_addr + off) as *const u64) };
+                    let start_bus = unsafe { *((entry_addr + off + 10) as *const u8) } as u64;
+                    let end_bus = unsafe { *((entry_addr + off + 11) as *const u8) } as u64;
+                    kprint!("MCFG: ");
+                    write_hex!(mcfg_base);
+                    kprint!(" bus=");
+                    write_hex!(start_bus);
+                    kprint!("..");
+                    write_hex!(end_bus);
+                    kprint!("\n");
+                    sprintln!(
+                        "MCFG: {:#x} bus={:#x}..{:#x}",
+                        mcfg_base, start_bus, end_bus
+                    );
+                    unsafe { pci::enumerate(mcfg_base, start_bus, end_bus) };
+                    if xhci_bar_phys.is_none() {
+                        xhci_bar_phys = unsafe { pci::find_xhci(mcfg_base, start_bus, end_bus) };
+                    }
+                    off += 16;
+                }
             }
 
             if sig == b"FACP" {

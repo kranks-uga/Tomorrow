@@ -10,18 +10,33 @@ pub fn glyph(c: u8) -> &'static [u8] {
     &FONT_DATA[offset..offset + bytes_per_glyph]
 }
 
-pub const GLYPH_W: u32 = 8;                                                                                                                                                                
-pub const GLYPH_H: u32 = 16;                                                                                                                                                               
-                                                                                                                                                                                             
-pub fn draw_char(c: u8, x: u32, y: u32, fg: u32, fb: *mut u32, pitch: u32) {                                                                                                               
+pub const GLYPH_W: u32 = 8;
+pub const GLYPH_H: u32 = 16;
+
+/// Нарисовать глиф в линейном фреймбуфере.
+///
+/// `fb` — байтовый указатель, `pitch` — байт на строку, `bpp` — 24 или 32.
+/// Пишем ровно `bpp / 8` байт на пиксель (24 bpp встречается на реальном железе).
+/// `bg` заливает всю клетку — это убирает мерцание при repaint: не нужно
+/// предварительно чистить весь экран.
+pub fn draw_char(c: u8, x: u32, y: u32, fg: u32, bg: u32, fb: *mut u8, pitch: u32, bpp: u32) {
     let g = glyph(c);
+    let bytes_pp = (bpp / 8) as usize;
     for row in 0..GLYPH_H {
         let byte = g[row as usize];
         for col in 0..GLYPH_W {
-            if byte & (0x80 >> col) != 0 {
-                let px = x + col;
-                let py = y + row;
-                unsafe { *fb.add((py * (pitch / 4) + px) as usize) = fg; }
+            let px = x + col;
+            let py = y + row;
+            let color = if byte & (0x80 >> col) != 0 { fg } else { bg };
+            let off = py as usize * pitch as usize + px as usize * bytes_pp;
+            unsafe {
+                let p = fb.add(off);
+                *p = color as u8;
+                *p.add(1) = (color >> 8) as u8;
+                *p.add(2) = (color >> 16) as u8;
+                if bytes_pp == 4 {
+                    *p.add(3) = (color >> 24) as u8;
+                }
             }
         }
     }
