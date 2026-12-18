@@ -132,6 +132,7 @@ DAC `rwx` on the inode; see [`md/syscalls.md`](md/syscalls.md).
 - Linux (Ubuntu/Debian, Arch, Fedora)
 - Rust nightly
 - `grub-mkrescue`, `xorriso`, `gcc`, `nasm`
+- `grub-mkstandalone`, `mkfs.fat` (dosfstools), `mtools` — for the USB stick image (`make-usb.sh`)
 - `qemu-system-x86_64` + OVMF (UEFI firmware) — to run in an emulator
 
 Automatic setup:
@@ -151,6 +152,23 @@ Builds the ELF kernel with `cargo` and packs it into a bootable ISO image, `tomo
 
 If Rust is installed from your distribution's packages (stable, no rustup), `make.sh`
 sets `RUSTC_BOOTSTRAP=1` automatically to allow the nightly `-Zbuild-std` flags.
+
+### USB stick image for real hardware
+
+```bash
+./make-usb.sh
+```
+
+Does not compile the kernel again: it takes the already built
+`target/x86_64-unknown-none/debug/tomorrow` (so run `./make.sh` first) and packs it
+into `tomorrow-usb.img`: an MBR with a single FAT32 partition (EFI System type)
+holding `EFI/BOOT/BOOTX64.EFI` (standalone GRUB), `boot/tomorrow.elf` and
+`boot/initrd.tar`.
+
+Some firmware, e.g. Gigabyte AORUS, fails to read the hybrid `tomorrow.iso`
+(ISO9660 + GPT + HFS+ + El Torito) to the end: GRUB gets an I/O error in the
+middle of the kernel file. The plain FAT32 image without the hybrid layout boots
+on such hardware. QEMU (`./run.sh`, `./smoke.sh`) still uses `tomorrow.iso`.
 
 ### Running in QEMU
 
@@ -203,11 +221,17 @@ Requires `python3`.
 ### Writing to real hardware
 
 ```bash
-./load.sh
+./load.sh                # picks tomorrow-usb.img if present, otherwise tomorrow.iso
+./load.sh tomorrow.iso   # or pass an image explicitly
 ```
 
-The script lists your disks and writes `tomorrow.iso` with `dd`.
+The script lists your disks and writes the chosen image with `dd` and `conv=fsync`.
+It only writes to a whole disk (not a partition), refuses the system disk (where `/`
+lives) and disks with mounted partitions, and asks for confirmation before writing.
 **Double-check the disk name** — the selected disk is overwritten completely.
+
+Boot from the stick in UEFI mode: choose the `UEFI: ...` entry in the boot menu,
+not Legacy/CSM.
 
 ---
 

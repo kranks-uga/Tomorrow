@@ -4,6 +4,7 @@
 
 # Образ и собранное ядро
 tomorrow.iso
+tomorrow-usb.img
 /iso/boot/tomorrow.elf
 
 # Прочее

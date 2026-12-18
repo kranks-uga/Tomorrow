@@ -133,6 +133,7 @@
 - Linux (Ubuntu/Debian, Arch, Fedora)
 - Rust nightly
 - `grub-mkrescue`, `xorriso`, `gcc`, `nasm`
+- `grub-mkstandalone`, `mkfs.fat` (dosfstools), `mtools` — для образа флешки (`make-usb.sh`)
 - `qemu-system-x86_64` + OVMF (UEFI-прошивка) — для запуска в эмуляторе
 
 Автоматическая установка:
@@ -152,6 +153,23 @@
 
 Если Rust установлен из пакетов дистрибутива (stable, без rustup), `make.sh`
 сам включит `RUSTC_BOOTSTRAP=1` для nightly-флагов `-Zbuild-std`.
+
+### Образ флешки для реального ПК
+
+```bash
+./make-usb.sh
+```
+
+Не компилирует ядро заново, а берёт уже собранное
+`target/x86_64-unknown-none/debug/tomorrow` (поэтому сначала нужен `./make.sh`)
+и упаковывает его в `tomorrow-usb.img`: MBR + один FAT32-раздел (тип EFI System)
+с `EFI/BOOT/BOOTX64.EFI` (GRUB standalone), `boot/tomorrow.elf` и
+`boot/initrd.tar`.
+
+Гибридный `tomorrow.iso` (ISO9660 + GPT + HFS+ + El Torito) некоторые прошивки,
+например Gigabyte AORUS, не дочитывают: GRUB получает I/O error на середине
+файла ядра. Простой FAT32-образ без гибридной разметки на таком железе грузится.
+Для QEMU (`./run.sh`, `./smoke.sh`) по-прежнему используется `tomorrow.iso`.
 
 ### Запуск в QEMU
 
@@ -204,11 +222,18 @@ cd host-tests && cargo test   # чистая логика: free-list, DAC, USTAR
 ### Запись на реальное железо
 
 ```bash
-./load.sh
+./load.sh                # возьмёт tomorrow-usb.img (если есть), иначе tomorrow.iso
+./load.sh tomorrow.iso   # или явно указать образ
 ```
 
-Скрипт покажет список дисков и запишет `tomorrow.iso` через `dd`.
-**Внимательно проверь имя диска** — выбранный диск будет полностью перезаписан.
+Скрипт покажет список дисков и запишет выбранный образ через `dd` с `conv=fsync`.
+Писать можно только на целый диск (не на раздел): на системный диск (где `/`)
+и на диск со смонтированными разделами скрипт откажется писать, а перед записью
+попросит подтверждение. **Внимательно проверь имя диска** — выбранный диск будет
+полностью перезаписан.
+
+Загружаться с флешки нужно в UEFI-режиме: в boot-menu выбирать пункт `UEFI: ...`,
+не Legacy/CSM.
 
 ---
 
