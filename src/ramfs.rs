@@ -90,6 +90,8 @@ static ROOT: Mutex<Vec<DirEntry>> = Mutex::new(Vec::new());
 pub fn init() {
     let base = unsafe { crate::MOD_START };
     let mut off: u64 = 0;
+    let uid = parse_octal(base, off + 108, 8) as u32;
+    let gid = parse_octal(base, off + 116, 8) as u32;
 
     loop {
         // внешний: по файлам
@@ -125,7 +127,7 @@ pub fn init() {
 
         ROOT.lock().push(DirEntry {
             name,
-            inode: Arc::new(Inode::new(data, 0, 0, mode)),
+            inode: Arc::new(Inode::new(data, uid, gid, mode)),
         });
 
         // --- переход к следующему header ---
